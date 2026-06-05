@@ -1,28 +1,54 @@
 import os
 import paramiko
+from infisical_sdk import InfisicalSDKClient
 from crewai import Agent, Task, Crew, LLM
 
-# 1. Initialize the Local Ollama Model
-os.environ["OPENAI_API_KEY"] = "NA"
-
-local_llm = LLM(
-    model="ollama/qwen2.5-coder:3b",
-    base_url="http://localhost:11434"
-)
-
-# 2. Plain Python Function to Fetch the Live Data First
-def get_live_centos_metrics():
-    """Directly connects to CentOS and grabs the real live process table."""
-    VM_IP = "192.168.1.110"  # <-- Your VirtualBox CentOS 7 IP
-    VM_USER = "root"          # <-- Your VM username
-    VM_PASS = "vamsivamzy"  # <-- Your VM password/key
+# -------------------------------------------------------------------------
+# 1. Authenticate and Pull Secrets from your local Infisical Instance
+# -------------------------------------------------------------------------
+def fetch_infisical_credentials():
+    client = InfisicalSDKClient(host="http://192.168.1.110")
     
+    client.auth.universal_auth.login(
+        client_id="ffed844b-a9bd-4253-a65a-0fab79022357",
+        client_secret="c2359dba30e3ba2e46e167f5886b0accebad3052a5e28e469a20695a8d1784db"
+    )
+    
+    secret_list = client.secrets.list_secrets(
+        project_id="5f811620-aca5-45dc-9f9b-36fc3b6f694b", 
+        environment_slug="dev", 
+        secret_path="/"
+    )
+    
+    ssh_user = None
+    ssh_pass = None
+    
+    # Match against the exact SDK camelCase definitions
+    for secret in secret_list.secrets:
+        if secret.secretKey == "SSH_USER":
+            ssh_user = secret.secretValue
+        elif secret.secretKey == "SSH_PASS":
+            ssh_pass = secret.secretValue
+            
+    if not ssh_user or not ssh_pass:
+        raise ValueError("Could not find keys named 'SSH_USER' or 'SSH_PASS' in your Infisical project workspace.")
+        
+    return ssh_user, ssh_pass
+
+print("🔐 Fetching target credentials securely from Infisical...")
+SSH_USER, SSH_PASS = fetch_infisical_credentials()
+
+# -------------------------------------------------------------------------
+# 2. Collect Live System Metrics via SSH
+# -------------------------------------------------------------------------
+def get_live_centos_metrics(username, password):
+    VM_IP = "192.168.1.110"
     command = "ps -eo pid,ppid,cmd,%mem,%cpu --sort=-%cpu | head -n 6"
 
     try:
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(VM_IP, username=VM_USER, password=VM_PASS, timeout=10)
+        ssh.connect(VM_IP, username=username, password=password, timeout=10)
         
         stdin, stdout, stderr = ssh.exec_command(command)
         output = stdout.read().decode('utf-8')
@@ -31,48 +57,34 @@ def get_live_centos_metrics():
     except Exception as e:
         return f"Failed to gather system data via SSH: {str(e)}"
 
-# Get the real data BEFORE the agent starts
-print("🛰️ Connecting directly to CentOS 7 VM via SSH to pull live process data...")
-live_metrics = get_live_centos_metrics()
-print("\n--- [ LIVE OS DATA CAPTURED ] ---")
-print(live_metrics)
-print("---------------------------------\n")
+print("🛰️ Connecting to CentOS 7 to extract live process data...")
+live_metrics = get_live_centos_metrics(SSH_USER, SSH_PASS)
 
-# 3. Create the Senior Linux System Administrator Agent (No tools needed now)
+# -------------------------------------------------------------------------
+# 3. Hand the Metrics over to CrewAI + Ollama
+# -------------------------------------------------------------------------
+os.environ["OPENAI_API_KEY"] = "NA"
+local_llm = LLM(model="ollama/qwen2.5-coder:3b", base_url="http://localhost:11434")
+
 sysadmin_agent = Agent(
     role="Senior Linux System Administrator",
     goal="Analyze provided system health metrics and isolate resource spikes.",
-    backstory="""You are an expert Linux Admin. You understand process metrics,
-    CPU/Memory consumption flags, and you know exactly how to diagnose system bottlenecks
-    on CentOS 7.""",
+    backstory="Expert Linux Admin specializing in CentOS 7 optimizations.",
     llm=local_llm,
     verbose=True,
     temperature=0.1
 )
 
-# 4. Define the Monitoring Task (Injecting the raw live metrics directly)
 monitoring_task = Task(
-    description=f"""
-    Analyze the following real-time process data captured directly from the CentOS 7 server:
-    
-    {live_metrics}
-    
-    Identify the processes with high resource usage, analyze their impact, and write a report.
-    """,
-    expected_output="""A cleanly formatted markdown report with sections for 'Resource Offenders' (listing the actual PIDs and processes provided), 'Analysis', and 'Actionable Insights'. 
-    Do not use placeholders like <process_name>; use the real data provided above.""",
+    description=f"Analyze this real-time process table data:\n\n{live_metrics}\n\nCompile a diagnostics report.",
+    expected_output="A beautifully formatted markdown report with sections for 'Resource Offenders', 'Analysis', and 'Actionable Insights'. Do not use placeholders.",
     agent=sysadmin_agent,
     output_file="system_report.md"
 )
 
-# 5. Assemble and Run the Crew
-monitoring_crew = Crew(
-    agents=[sysadmin_agent],
-    tasks=[monitoring_task],
-    verbose=True
-)
+monitoring_crew = Crew(agents=[sysadmin_agent], tasks=[monitoring_task], verbose=True)
 
 if __name__ == "__main__":
-    print("🚀 Local AI Monitoring Agent is analyzing the captured data...")
-    result = monitoring_crew.kickoff()
+    print("🚀 Local AI Monitoring Agent is generating the report...")
+    monitoring_crew.kickoff()
     print("\nTarget Monitoring Complete! Output saved to system_report.md")
